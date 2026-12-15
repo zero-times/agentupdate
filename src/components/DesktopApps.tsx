@@ -25,7 +25,7 @@ export function DesktopApps() {
   useEffect(()=>{void refresh();},[]);
   return <section className="desktop-apps" aria-label="桌面应用更新检测">
     <div className="section-heading"><div><p className="eyebrow">官方渠道 / 本机应用</p><h2>应用版本与更新检测</h2></div></div>
-    <p className="muted">检测本机应用，与官方公开渠道比较。可在这里下载、校验、备份并安装；不同应用可同时升级；升级前请退出目标应用。</p>
+    <p className="muted">检测本机应用，与官方公开渠道比较。可在这里下载、校验并安装，不保留本地备份；不同应用可同时升级；升级前请退出目标应用。</p>
     {error&&<p className="error" role="alert">{error}</p>}
     {!checks.length&&(busy?<div className="tool-grid" role="status" aria-label="正在读取应用版本与公开渠道">{[0,1,2].map(i=><div key={i} className="tool-card skeleton-card" aria-hidden="true"><span className="skeleton-line" style={{width:'42%'}}/><span className="skeleton-line"/><span className="skeleton-line" style={{width:'66%'}}/></div>)}</div>:<p className="empty">尚未检查桌面应用。</p>)}
     <div className="tool-grid">{checks.map(check=><article className={`tool-card desktop-app-card ${check.state==='update_available'?'has-update':''}`} key={check.product} data-desktop-product={check.product}>

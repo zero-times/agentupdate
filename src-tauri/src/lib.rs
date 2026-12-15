@@ -174,15 +174,8 @@ fn complete_app_install(
     record: deploy::Record,
 ) -> Result<deploy::Summary, error::AppError> {
     if record.product == deploy::BundleProduct::Agentupdate {
-        deploy::validate_destination(home, record.product, &record.destination)?;
-        if deploy::destination(home, record.product)? != record.destination {
-            return Err(error::AppError::new(
-                "APP_SELF_PATH",
-                "当前运行应用与更新目标不同。",
-            ));
-        }
         progress::phase(progress::Phase::Installing);
-        deploy::launch_helper(root, &record.id, false)?;
+        deploy::launch_helper(root, home, &record.id)?;
         state
             .restarting
             .store(true, std::sync::atomic::Ordering::SeqCst);

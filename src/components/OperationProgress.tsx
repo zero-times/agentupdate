@@ -29,7 +29,7 @@ export function OperationProgress({progress,label='安装进度'}:{progress:Prog
   <div className="progress-heading"><span role="status">{labels[progress.phase]}</span><span>{measured?`${Math.floor(value!*100)}%`:''}</span></div>
   <progress aria-label={label} value={value} max={1}/>
   {downloading&&<p className="muted">{mb(progress.downloadedBytes)}{progress.totalBytes?` / ${mb(progress.totalBytes)}`:' · 正在下载，文件大小尚未确认'}</p>}
-  {progress.phase==='restarting'&&<p className="muted">安装包已校验，旧应用已备份。后台进程完成安装后自动打开新版。</p>}
+  {progress.phase==='restarting'&&<p className="muted">安装包已校验。后台进程完成安装后自动打开新版。</p>}
   {progress.errorCode&&<p className="muted">{progress.errorCode} · 请查看安装记录</p>}
  </div>;
 }

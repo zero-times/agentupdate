@@ -246,15 +246,9 @@ fn bundle_fixture() -> (PathBuf, PathBuf, deploy::Record) {
     let staged = work.join("extracted/AgentUpdate.app");
     fake_bundle(&destination, "0.1.0");
     fake_bundle(&staged, "0.2.0");
-    assert!(std::process::Command::new("/usr/bin/ditto")
-        .arg(&destination)
-        .arg(work.join("original.app"))
-        .status()
-        .unwrap()
-        .success());
+    fs::write(work.join("package.zip"), b"fixture").unwrap();
     let original = agentupdate::backup::snapshot::scan(&destination, None).unwrap();
     let staged = agentupdate::backup::snapshot::scan(&staged, None).unwrap();
-    let config = agentupdate::backup::snapshot::scan(&home, Some(&[])).unwrap();
     let r = deploy::Record {
         id,
         product: BundleProduct::Agentupdate,
@@ -265,7 +259,6 @@ fn bundle_fixture() -> (PathBuf, PathBuf, deploy::Record) {
         created_at: 1,
         original: Some(original),
         staged,
-        config,
         home: home.clone(),
     };
     agentupdate::platform::files::write_atomic(
@@ -276,7 +269,7 @@ fn bundle_fixture() -> (PathBuf, PathBuf, deploy::Record) {
     (home, data, r)
 }
 #[test]
-fn signed_bundle_swap_and_rollback_preserve_the_original() {
+fn signed_bundle_swap_keeps_only_the_record() {
     let (home, data, r) = bundle_fixture();
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = events.clone();
@@ -308,43 +301,29 @@ fn signed_bundle_swap_and_rollback_preserve_the_original() {
         deploy::plist(&r.destination).unwrap()["CFBundleShortVersionString"],
         "0.2.0"
     );
-    let restored = deploy::rollback(&data, &home, &r.id).unwrap();
-    assert_eq!(restored.state, "restored");
-    agentupdate::backup::snapshot::verify_tree(&r.destination, r.original.as_ref().unwrap())
-        .unwrap();
+    let work = data.join("app-installs").join(&r.id);
+    assert_eq!(fs::read_dir(work).unwrap().count(), 1);
+    assert!(deploy::history(&data).unwrap()[0].original.is_none());
+    assert_eq!(fs::read_dir(home.join("Applications")).unwrap().count(), 1);
     fs::remove_dir_all(home).unwrap();
 }
 #[test]
-fn altered_bundle_is_rejected_before_swap_and_interrupted_swap_can_restore() {
-    let (home, data, mut r) = bundle_fixture();
+fn altered_bundle_is_rejected_before_swap() {
+    let (home, data, r) = bundle_fixture();
     let work = data.join("app-installs").join(&r.id);
     let staged = work.join("extracted/AgentUpdate.app");
     fs::write(staged.join("Contents/MacOS/fixture"), "corrupt").unwrap();
     assert!(deploy::install(&data, &home, &r.id, std::env::consts::ARCH).is_err());
     agentupdate::backup::snapshot::verify_tree(&r.destination, r.original.as_ref().unwrap())
         .unwrap();
-    let displaced = r
-        .destination
-        .parent()
-        .unwrap()
-        .join(format!(".agentupdate-old-{}.app", r.id));
-    fs::rename(&r.destination, &displaced).unwrap();
-    r.state = "installing".into();
-    agentupdate::platform::files::write_atomic(
-        &work.join("record.json"),
-        &serde_json::to_vec(&r).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        deploy::rollback(&data, &home, &r.id).unwrap().state,
-        "restored"
-    );
-    agentupdate::backup::snapshot::verify_tree(&r.destination, r.original.as_ref().unwrap())
-        .unwrap();
+    let work = data.join("app-installs").join(&r.id);
+    assert_eq!(fs::read_dir(work).unwrap().count(), 1);
+    assert!(deploy::history(&data).unwrap()[0].original.is_none());
+    assert_eq!(fs::read_dir(home.join("Applications")).unwrap().count(), 1);
     fs::remove_dir_all(home).unwrap();
 }
 #[test]
-#[ignore = "Official Codex/Claude packages installed only under a temporary user's Applications, then restored to absent"]
+#[ignore = "Official Codex/Claude packages installed only under a temporary user's Applications, then cleaned up"]
 fn official_desktop_install_roundtrip() {
     let product = if std::env::var("AGENTUPDATE_TEST_APP").as_deref() == Ok("codex") {
         BundleProduct::Codex
@@ -385,19 +364,18 @@ fn official_desktop_install_roundtrip() {
         std::env::consts::ARCH,
     )
     .unwrap();
-    assert_eq!(
-        deploy::rollback(&data, &home, &r.id).unwrap().state,
-        "restored"
-    );
-    assert!(!r.destination.exists());
+    let work = data.join("app-installs").join(&r.id);
+    assert_eq!(fs::read_dir(work).unwrap().count(), 1);
+    assert!(deploy::history(&data).unwrap()[0].original.is_none());
+    assert_eq!(fs::read_dir(home.join("Applications")).unwrap().count(), 1);
     if let Some(path) = std::env::var_os("AGENTUPDATE_INSTALL_EVIDENCE") {
-        fs::write(path,serde_json::to_vec_pretty(&serde_json::json!({"product":product,"version":package.version,"sha256":package.sha256,"officialDownloadVerified":true,"vendorSignatureVerified":true,"installationVerified":true,"rollbackToAbsent":true,"homeIsolated":true})).unwrap()).unwrap();
+        fs::write(path,serde_json::to_vec_pretty(&serde_json::json!({"product":product,"version":package.version,"sha256":package.sha256,"officialDownloadVerified":true,"vendorSignatureVerified":true,"installationVerified":true,"payloadRemoved":true,"homeIsolated":true})).unwrap()).unwrap();
     }
     fs::remove_dir_all(home).unwrap();
 }
 #[test]
 #[ignore = "Uses the built production executable as a real detached helper, waiting for a fixture parent process to exit"]
-fn production_helper_waits_installs_and_can_restore() {
+fn production_helper_waits_installs_and_cleans_up() {
     let binary = std::env::var_os("AGENTUPDATE_HELPER_BINARY").unwrap();
     let command = || {
         if std::env::var("AGENTUPDATE_HELPER_ARCH").as_deref() == Ok("x86_64") {
@@ -436,19 +414,12 @@ fn production_helper_waits_installs_and_can_restore() {
         "0.2.0"
     );
     std::thread::sleep(std::time::Duration::from_secs(2));
-    assert!(command()
-        .arg("--restore-helper")
-        .arg(&data)
-        .arg(&r.id)
-        .arg("99999999")
-        .status()
-        .unwrap()
-        .success());
-    assert_eq!(deploy::history(&data).unwrap()[0].state, "restored");
-    agentupdate::backup::snapshot::verify_tree(&r.destination, r.original.as_ref().unwrap())
-        .unwrap();
+    let work = data.join("app-installs").join(&r.id);
+    assert_eq!(fs::read_dir(work).unwrap().count(), 1);
+    assert!(deploy::history(&data).unwrap()[0].original.is_none());
+    assert_eq!(fs::read_dir(home.join("Applications")).unwrap().count(), 1);
     if let Some(path) = std::env::var_os("AGENTUPDATE_INSTALL_EVIDENCE") {
-        fs::write(path,serde_json::to_vec_pretty(&serde_json::json!({"helperWaitedForParent":true,"headlessBundleReplacement":true,"restartRequested":true,"restoreHelperVerified":true,"dailyApplicationChanged":false})).unwrap()).unwrap();
+        fs::write(path,serde_json::to_vec_pretty(&serde_json::json!({"helperWaitedForParent":true,"headlessBundleReplacement":true,"restartRequested":true,"payloadRemoved":true,"dailyApplicationChanged":false})).unwrap()).unwrap();
     }
     fs::remove_dir_all(home).unwrap();
 }

@@ -1,4 +1,4 @@
-//! Headless bundle installer with durable snapshots and an out-of-process self updater.
+//! Headless bundle installer with atomic replacement and an out-of-process self updater.
 use crate::{
     artifacts,
     backup::snapshot,
@@ -55,17 +55,6 @@ impl BundleProduct {
             Self::Chatgpt => Some(Product::Chatgpt),
         }
     }
-    fn config(self) -> &'static [&'static str] {
-        match self {
-            Self::Codex => &[".codex/config.toml", ".codex/auth.json"],
-            Self::Claude => &[
-                "Library/Application Support/Claude/config.json",
-                "Library/Preferences/com.anthropic.claudefordesktop.plist",
-            ],
-            Self::Chatgpt => &["Library/Preferences/com.openai.chat.plist"],
-            Self::Agentupdate => &[],
-        }
-    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,7 +68,6 @@ pub struct Record {
     pub created_at: u64,
     pub original: Option<snapshot::Snapshot>,
     pub staged: snapshot::Snapshot,
-    pub config: snapshot::Snapshot,
     pub home: PathBuf,
 }
 #[derive(Clone, Debug)]
@@ -90,10 +78,7 @@ pub struct Package {
     pub zip: bool,
 }
 fn err(code: &'static str) -> AppError {
-    AppError::new(
-        code,
-        "应用安装未确认完成，旧应用与恢复材料已保留。请查看安装记录。",
-    )
+    AppError::new(code, "应用安装未确认完成，请重新下载所需版本并安装。")
 }
 fn directory(path: &Path) -> Result<(), AppError> {
     let m = fs::symlink_metadata(path).map_err(|_| err("APP_PATH"))?;
@@ -420,23 +405,17 @@ pub fn prepare_at(
     if product != BundleProduct::Agentupdate {
         running(&destination)?;
     }
-    let config = snapshot::scan(home, Some(product.config()))?;
-    if config.bytes > 64 * 1024 * 1024 {
-        return Err(err("APP_CONFIG_SIZE"));
-    }
     let original = if destination.exists() {
         Some(snapshot::scan(&destination, None)?)
     } else {
         None
     };
-    snapshot::require_space(
-        snapshot::available_space(root)?,
-        original.as_ref().map_or(0, |s| s.bytes).saturating_mul(2) + 4 * 1024 * 1024 * 1024,
-    )?;
+    snapshot::require_space(snapshot::available_space(root)?, 4 * 1024 * 1024 * 1024)?;
     files::private_directory(&root.join("app-installs"))?;
     let id = uuid::Uuid::new_v4().to_string();
     let work = work(root, &id)?;
     files::private_directory(&work)?;
+    let mut cleanup = Payload(Some(work.clone()));
     let path = work.join(if package.zip {
         "package.zip"
     } else {
@@ -447,12 +426,6 @@ pub fn prepare_at(
     let bundle = unpack(&path, &work, product, package.zip)?;
     verify_bundle(&bundle, product, &package.version, arch)?;
     let staged = snapshot::scan(&bundle, None)?;
-    crate::progress::phase(crate::progress::Phase::BackingUp);
-    snapshot::copy(home, &work.join("config"), &config)?;
-    if let Some(old) = &original {
-        copy(&destination, &work.join("original.app"))?;
-        snapshot::verify_tree(&work.join("original.app"), old)?;
-    }
     let r = Record {
         id,
         product,
@@ -463,10 +436,10 @@ pub fn prepare_at(
         created_at: storage::now(),
         original,
         staged,
-        config,
         home: home.into(),
     };
     save(&work, &r)?;
+    cleanup.0 = None;
     Ok(r)
 }
 fn validate_record(root: &Path, home: &Path, id: &str) -> Result<(PathBuf, Record), AppError> {
@@ -475,7 +448,6 @@ fn validate_record(root: &Path, home: &Path, id: &str) -> Result<(PathBuf, Recor
     if r.id != id || r.home != home {
         return Err(err("APP_INSTALL_ID"));
     }
-    validate_destination(home, r.product, &r.destination)?;
     Ok((work, r))
 }
 pub fn install(root: &Path, home: &Path, id: &str, arch: &str) -> Result<Record, AppError> {
@@ -492,147 +464,109 @@ pub(crate) fn install_locked(
     if r.state != "prepared" {
         return Err(err("APP_INSTALL_STATE"));
     }
+    let _cleanup = Payload(Some(work.clone()));
+    let result = validate_destination(home, r.product, &r.destination)
+        .and_then(|_| replace_bundle(&work, &mut r, arch));
+    r.original = None;
+    r.staged.entries.clear();
+    r.staged.bytes = 0;
+    r.state = if result.is_ok() {
+        "succeeded"
+    } else {
+        "failed"
+    }
+    .into();
+    r.failure_code = result.as_ref().err().map(|e| e.code.into());
+    save(&work, &r)?;
+    result?;
+    Ok(r)
+}
+
+// Keep only the installation record. Never recurse into a DMG mount.
+struct Payload(Option<PathBuf>);
+impl Drop for Payload {
+    fn drop(&mut self) {
+        if let Some(work) = &self.0 {
+            for file in ["package.zip", "package.dmg", "agentupdate-helper"] {
+                let _ = fs::remove_file(work.join(file));
+            }
+            let _ = fs::remove_dir_all(work.join("extracted"));
+            let _ = fs::remove_dir(work.join("mount"));
+            let _ = fs::remove_dir(work);
+        }
+    }
+}
+
+fn replace_bundle(work: &Path, r: &mut Record, arch: &str) -> Result<(), AppError> {
     running(&r.destination)?;
     let source = work.join("extracted").join(r.product.name());
     snapshot::verify_tree(&source, &r.staged)?;
     verify_bundle(&source, r.product, &r.version, arch)?;
     if let Some(old) = &r.original {
         snapshot::verify_tree(&r.destination, old)?;
-        snapshot::verify_tree(&work.join("original.app"), old)?;
     } else if r.destination.exists() {
         return Err(err("APP_CHANGED"));
-    }
-    if snapshot::scan(home, Some(r.product.config()))?.entries != r.config.entries {
-        return Err(err("APP_CONFIG_CHANGED"));
     }
     let replacement = r
         .destination
         .parent()
         .unwrap()
         .join(format!(".agentupdate-new-{}.app", r.id));
-    let displaced = r
-        .destination
-        .parent()
-        .unwrap()
-        .join(format!(".agentupdate-old-{}.app", r.id));
-    if replacement.exists() || displaced.exists() {
+    if fs::symlink_metadata(&replacement).is_ok() {
         return Err(err("APP_SWAP_CONFLICT"));
     }
-    crate::progress::phase(crate::progress::Phase::Installing);
-    copy(&source, &replacement)?;
-    snapshot::verify_tree(&replacement, &r.staged)?;
-    running(&r.destination)?;
-    if let Some(old) = &r.original {
-        snapshot::verify_tree(&r.destination, old)?;
-    } else if fs::symlink_metadata(&r.destination).is_ok() {
-        return Err(err("APP_CHANGED"));
-    }
-    if snapshot::scan(home, Some(r.product.config()))?.entries != r.config.entries {
-        return Err(err("APP_CONFIG_CHANGED"));
-    }
-    r.state = "installing".into();
-    save(&work, &r)?;
-    let result: Result<(), AppError> = (|| {
-        if r.destination.exists() {
-            fs::rename(&r.destination, &displaced).map_err(|_| err("APP_SWAP"))?;
+    let result = (|| {
+        crate::progress::phase(crate::progress::Phase::Installing);
+        copy(&source, &replacement)?;
+        snapshot::verify_tree(&replacement, &r.staged)?;
+        running(&r.destination)?;
+        if let Some(old) = &r.original {
+            snapshot::verify_tree(&r.destination, old)?;
+        } else if fs::symlink_metadata(&r.destination).is_ok() {
+            return Err(err("APP_CHANGED"));
         }
-        fs::rename(&replacement, &r.destination).map_err(|_| err("APP_SWAP"))?;
+        r.state = "installing".into();
+        save(&work, &r)?;
+        // Exchange atomically on the destination volume, or refuse to overwrite a new app.
+        let from = std::ffi::CString::new(replacement.as_os_str().as_encoded_bytes())
+            .map_err(|_| err("APP_SWAP"))?;
+        let to = std::ffi::CString::new(r.destination.as_os_str().as_encoded_bytes())
+            .map_err(|_| err("APP_SWAP"))?;
+        let flags = if r.original.is_some() {
+            libc::RENAME_SWAP
+        } else {
+            libc::RENAME_EXCL
+        };
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+            return Err(err("APP_SWAP"));
+        }
         files::sync_directory(r.destination.parent().unwrap())?;
         crate::progress::phase(crate::progress::Phase::Verifying);
         snapshot::verify_tree(&r.destination, &r.staged)?;
         verify_bundle(&r.destination, r.product, &r.version, arch)?;
         Ok(())
     })();
-    match result {
-        Ok(()) => {
-            r.state = "succeeded".into();
-            save(&work, &r)?;
-        }
-        Err(e) => {
-            r.state = "needs_recovery".into();
-            r.failure_code = Some(e.code.into());
-            save(&work, &r)?;
-            let _ = restore(root, home, id);
-            return Err(e);
+    // After exchange this path holds the old bundle, before exchange the staged copy.
+    if let Err(e) = fs::remove_dir_all(&replacement) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(err("APP_CLEANUP"));
         }
     }
-    Ok(r)
+    result
 }
-pub fn rollback(root: &Path, home: &Path, id: &str) -> Result<Record, AppError> {
-    let _lock = OperationLock::acquire(&root.join("locks/operation.lock"))?;
-    restore(root, home, id)
-}
-fn restore(root: &Path, home: &Path, id: &str) -> Result<Record, AppError> {
-    let (work, mut r) = validate_record(root, home, id)?;
-    if ![
-        "succeeded",
-        "needs_recovery",
-        "installing",
-        "installed_not_restarted",
-    ]
-    .contains(&r.state.as_str())
-    {
-        return Err(err("APP_INSTALL_STATE"));
-    }
-    running(&r.destination)?;
-    if r.destination.exists() {
-        if let Some(old) = &r.original {
-            if snapshot::verify_tree(&r.destination, old).is_ok() {
-                r.state = "restored".into();
-                save(&work, &r)?;
-                return Ok(r);
-            }
-        }
-        snapshot::verify_tree(&r.destination, &r.staged)?;
-    }
-    let rescue = r
-        .destination
-        .parent()
-        .unwrap()
-        .join(format!(".agentupdate-rescue-{}.app", r.id));
-    if rescue.exists() {
-        return Err(err("APP_SWAP_CONFLICT"));
-    }
-    if let Some(old) = &r.original {
-        snapshot::verify_tree(&work.join("original.app"), old)?;
-        let replacement = r
-            .destination
-            .parent()
-            .unwrap()
-            .join(format!(".agentupdate-restore-{}.app", r.id));
-        if replacement.exists() {
-            return Err(err("APP_SWAP_CONFLICT"));
-        }
-        copy(&work.join("original.app"), &replacement)?;
-        snapshot::verify_tree(&replacement, old)?;
-        if r.destination.exists() {
-            fs::rename(&r.destination, &rescue).map_err(|_| err("APP_RESTORE"))?;
-        }
-        fs::rename(&replacement, &r.destination).map_err(|_| err("APP_RESTORE"))?;
-        snapshot::verify_tree(&r.destination, old)?;
-    } else if r.destination.exists() {
-        fs::rename(&r.destination, &rescue).map_err(|_| err("APP_RESTORE"))?;
-    }
-    files::sync_directory(r.destination.parent().unwrap())?;
-    r.state = "restored".into();
-    save(&work, &r)?;
-    Ok(r)
-}
-pub fn launch_helper(root: &Path, id: &str, restore: bool) -> Result<(), AppError> {
-    let work = work(root, id)?;
-    let r = read(&work)?;
-    if r.product != BundleProduct::Agentupdate
-        || (!restore && r.state != "prepared")
-        || (restore
-            && ![
-                "succeeded",
-                "needs_recovery",
-                "installing",
-                "installed_not_restarted",
-            ]
-            .contains(&r.state.as_str()))
-    {
+
+pub fn launch_helper(root: &Path, home: &Path, id: &str) -> Result<(), AppError> {
+    let (work, r) = validate_record(root, home, id)?;
+    if r.product != BundleProduct::Agentupdate || r.state != "prepared" {
         return Err(err("APP_SELF_STATE"));
+    }
+    let mut cleanup = Payload(Some(work.clone()));
+    validate_destination(home, r.product, &r.destination)?;
+    if destination(home, r.product)? != r.destination {
+        return Err(AppError::new(
+            "APP_SELF_PATH",
+            "当前运行应用与更新目标不同。",
+        ));
     }
     let helper = work.join("agentupdate-helper");
     fs::copy(
@@ -644,11 +578,7 @@ pub fn launch_helper(root: &Path, id: &str, restore: bool) -> Result<(), AppErro
         .map_err(|_| err("APP_HELPER"))?;
     let mut cmd = std::process::Command::new(&helper);
     cmd.args([
-        if restore {
-            "--restore-helper"
-        } else {
-            "--install-helper"
-        },
+        "--install-helper",
         &root.display().to_string(),
         id,
         &std::process::id().to_string(),
@@ -666,12 +596,12 @@ pub fn launch_helper(root: &Path, id: &str, restore: bool) -> Result<(), AppErro
         });
     }
     cmd.spawn().map_err(|_| err("APP_HELPER"))?;
+    cleanup.0 = None;
     Ok(())
 }
 pub fn helper_entry() -> bool {
     let args: Vec<_> = std::env::args().collect();
-    let restore = args.get(1).map(String::as_str) == Some("--restore-helper");
-    if !restore && args.get(1).map(String::as_str) != Some("--install-helper") {
+    if args.get(1).map(String::as_str) != Some("--install-helper") {
         return false;
     }
     let result = (|| -> Result<(), AppError> {
@@ -686,19 +616,10 @@ pub fn helper_entry() -> bool {
         }
         let work = work(&root, id)?;
         let mut r = read(&work)?;
-        if r.product != BundleProduct::Agentupdate
-            || (!restore && r.state != "prepared")
-            || (restore
-                && ![
-                    "succeeded",
-                    "needs_recovery",
-                    "installing",
-                    "installed_not_restarted",
-                ]
-                .contains(&r.state.as_str()))
-        {
+        if r.product != BundleProduct::Agentupdate || r.state != "prepared" {
             return Err(err("APP_SELF_STATE"));
         }
+        let _cleanup = Payload(Some(work.clone()));
         for _ in 0..200 {
             if unsafe { libc::kill(pid, 0) } != 0 {
                 break;
@@ -711,11 +632,7 @@ pub fn helper_entry() -> bool {
             save(&work, &r)?;
             return Err(err("APP_EXIT_TIMEOUT"));
         }
-        let mut installed = if restore {
-            rollback(&root, &r.home, id)?
-        } else {
-            install(&root, &r.home, id, std::env::consts::ARCH)?
-        };
+        let mut installed = install(&root, &r.home, id, std::env::consts::ARCH)?;
         if process::run(
             Path::new("/usr/bin/open"),
             &[installed.destination.display().to_string()],
@@ -768,7 +685,7 @@ impl From<Record> for Summary {
             version: r.version,
             destination: r.destination,
             state: r.state,
-            has_backup: r.original.is_some(),
+            has_backup: false,
             failure_code: r.failure_code,
             created_at: r.created_at,
         }

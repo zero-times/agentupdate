@@ -15,5 +15,5 @@ export function BundleInstall({product,label,onInstalled,onBusyChange,disabled=f
   } catch(e){fail(target);setError(errorMessage(e));}
   finally{if(!reboot){active.current=false;onBusyChange?.(false);}setBusy(false);}
  }
- return <div className="bundle-install"><button className="primary" disabled={disabled||busy||restarting||progress[target]?.phase==='succeeded'} onClick={()=>void install()}>{restarting?<><Spinner size={12}/>正在安装并重启…</>:busy?<><Spinner size={12}/>正在安装…</>:progress[target]?.phase==='succeeded'?'安装完成':label}</button>{progress[target]&&<OperationProgress progress={progress[target]}/>} {error&&<p className="notice" role="alert">{error}</p>}</div>;
+ return <div className="bundle-install"><button className="primary" disabled={disabled||busy||restarting||progress[target]?.phase==='succeeded'} onClick={()=>void install()}>{restarting?<><Spinner size={12}/>正在安装并重启…</>:busy?<><Spinner size={12}/>正在安装…</>:progress[target]?.phase==='succeeded'?'安装完成':label}</button>{progress[target]&&<OperationProgress progress={progress[target]}/>} {error&&<p className="notice" role="alert">{error} 如需重装，请从官方渠道重新下载所需版本。</p>}</div>;
 }

@@ -2,7 +2,7 @@
 
 AgentUpdate 是 macOS 上的 AI Agent 工具更新工作台，集中发现本机 CLI 与桌面应用、查询官方版本、安装并升级。支持 Codex、Claude Code、Gemini、Deepseek CLI，以及 Codex、Claude、ChatGPT 桌面应用。
 
-下载：[GitHub Releases](https://github.com/zero-times/agentupdate/releases/latest)。当前版本 v0.4.1，详见[更新说明](docs/releases/v0.4.1.md)。提供 macOS 15+、Apple Silicon / Intel 通用 DMG、应用 ZIP 和 SHA256SUMS。安装包采用 ad-hoc 完整性签名，未完成 Developer ID 签名与 Apple 公证。
+下载：[GitHub Releases](https://github.com/zero-times/agentupdate/releases/latest)。当前版本 v0.4.2，详见[更新说明](docs/releases/v0.4.2.md)。提供 macOS 15+、Apple Silicon / Intel 通用 DMG、应用 ZIP 和 SHA256SUMS。安装包采用 ad-hoc 完整性签名，未完成 Developer ID 签名与 Apple 公证。
 
 ## 同时升级
 
@@ -14,7 +14,9 @@ AgentUpdate 是 macOS 上的 AI Agent 工具更新工作台，集中发现本机
 
 ## 备份与任务记录
 
-升级前仍备份配置与旧安装，材料保存在当前用户的私有应用数据目录。历史记录可查看结果、错误码并导出脱敏日志。已结束的任务（含失败）默认折叠在页面底部，每次显示 5 条；失败摘要按安装实例去重，后续成功后不再提示旧失败。
+桌面应用与 AgentUpdate 自身升级时不备份旧应用或配置，安装结束后清理安装包和临时副本，仅保留安装记录。遇到异常时，请重新下载所需版本并安装。
+
+命令行工具升级前仍备份配置与旧安装，材料保存在当前用户的私有应用数据目录。历史记录可查看结果、错误码并导出脱敏日志。已结束的任务（含失败）默认折叠在页面底部，每次显示 5 条；失败摘要按安装实例去重，后续成功后不再提示旧失败。
 
 v0.4.0 已移除恢复旧版本、回滚应用和恢复为未安装功能，包括界面入口和对应桌面调用接口。历史数据继续兼容读取，不自动删除既有备份。失败记录不会永久阻止重新检测和升级；若工具命令已经损坏，请通过官方安装方式重新安装。
 
